@@ -30,6 +30,31 @@ PHRASES = [
     (r"importantly,? ", ""),
     (r"thus,? ", "so "),
     (r"hence,? ", "so "),
+    # Staged run-up, "deep" sayings, and arguing with no one.
+    # Checklist adapted from blader/humanizer (MIT), which draws on Wikipedia:Signs of AI writing.
+    (r"let(?:'s| us) (?:dive in|explore|break (?:this|it) down)[.!:,] ?", ""),
+    (r"here(?:'s| is) what you need to know[.!:] ?", ""),
+    (r"here(?:'s| is) the thing[:,] ", ""),
+    (r"the thing is (?:that |[:,] )", ""),
+    (r"without further ado,? ", ""),
+    (r"quick note[:,] ", ""),
+    (r"heads up[:,] ", ""),
+    (r"let(?:'s| us) be honest, ", ""),
+    (r"real talk, ", ""),
+    (r"the real question is ", "the question is "),
+    (r"at its core,? ", ""),
+    (r"what really matters is ", "what matters is "),
+    (r"in reality,? ", ""),
+    (r"fundamentally,? ", ""),
+    (r"the deeper issue is (?:that )?", "the problem is "),
+    (r"the heart of the matter is (?:that )?", "the main issue is "),
+    (r"is the (?:language|currency|architecture) of ", "is about "),
+    (r"to be clear,? ", ""),
+    (r"don'?t get me wrong,? ", ""),
+    (r"could potentially ", "could "),
+    (r"might arguably ", "might "),
+    (r"it is possible that ", "maybe "),
+    (r"to be fair,? ", ""),
     # Inflated vocabulary
     (r"delve(?:s)? into", "dig into"),
     (r"delving into", "digging into"),
@@ -49,7 +74,7 @@ PHRASES = [
     (r"leverag(?:e|ing)", "us(e|ing)"),
     (r"utiliz(?:e|es|ed|ing)", "us(e|es|ed|ing)"),
     (r"utilization", "use"),
-    (r"facilitat(?:e|es|ed|ing)", "help(|s|ed|ing)"),
+    (r"facilitat(?:e|es|ed|ing)", "support(|s|ed|ing)"),
     (r"bolster(?:s)?", "boost"),
     (r"garner(?:s|ed)?", "get"),
     (r"streamlin(?:e|es|ed|ing)", "simplif(y|ies|ied|ying)"),
@@ -82,6 +107,38 @@ PHRASES = [
     (r"vibrant", "lively"),
     (r"robust", "solid"),
     (r"paramount", "most important"),
+    # More stock vocabulary, inflated significance, sales language, and is/are/has dodges.
+    (r"enduring legacy", "lasting effect"),
+    (r"enduring", "lasting"),
+    (r"interplay", "interaction"),
+    (r"align with", "match with"),
+    (r"aligns with", "matches with"),
+    (r"aligned with", "matched with"),
+    (r"valuable", "useful"),
+    (r"bolstered", "boosted"),
+    (r"highlighting", "showing"),
+    (r"underscoring", "showing"),
+    (r"emphasizing", "stressing"),
+    (r"symbolizing", "standing for"),
+    (r"functions as", "is"),
+    (r"operates as", "is"),
+    (r"nestled (?:in|within)", "in"),
+    (r"in the heart of ", "in "),
+    (r"rich (?:cultural )?heritage", "history"),
+    (r"stunning", "impressive"),
+    (r"breathtaking", "impressive"),
+    (r"must-visit", "popular"),
+    (r"renowned", "well known"),
+    (r"groundbreaking", "new"),
+    (r"profound", "deep"),
+    (r"exemplifies", "shows"),
+    (r"setting the stage for", "leading to"),
+    (r"leaves? an indelible mark", "has a lasting effect"),
+    (r"a step in the right direction", "an improvement"),
+    # Knowledge-limit disclaimers
+    (r"as of my last (?:knowledge )?(?:update|training),? ", ""),
+    (r"based on (?:the )?available information,? ", ""),
+    (r"while specific details (?:are|remain) (?:limited|unavailable),? ", ""),
     (r"(?:great|excellent) question!? ?", ""),
     (r"i hope this helps!?\.?", ""),
 ]
@@ -139,6 +196,25 @@ def contract(text, rate=0.85):
     return text
 
 
+_AN_WORDS = r"important|impressive|excellent|essential|interesting|obvious|unusual|honest|amazing|enormous|effective|endless|ideal|urgent"
+_A_WORDS = r"lasting|thorough|solid|key|new|deep|popular|useful|unique|united|usual|one"
+
+
+def _fix_article(m):
+    art, word = m.group(1), m.group(2)
+    target = "an" if art.lower() == "a" else "a"
+    if art[:1].isupper():
+        target = target.capitalize()
+    return target + " " + word
+
+
+def fix_articles(text):
+    """Repairs a/an after the word swaps above (e.g. "a crucial" -> "a important")."""
+    text = re.sub(r"\b(a) (" + _AN_WORDS + r")\b", _fix_article, text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(an) (" + _A_WORDS + r")\b", _fix_article, text, flags=re.IGNORECASE)
+    return text
+
+
 def punctuation(text):
     # em/en dashes used as asides -> commas or parentheses; semicolons -> periods
     text = re.sub(r"\s*[—–]\s*([^—–.!?]{1,60}?)\s*[—–]\s*", r" (\1) ", text)
@@ -148,7 +224,7 @@ def punctuation(text):
     return text
 
 
-META = re.compile(r"^\s*[(\[]?\s*(?:note|notes|edit|p\.?s|i (?:tried|rewrote|have rewritten|made)|this (?:version|rewrite)|here(?:'s| is) (?:the|my|a) (?:rewritten|revised))\b.*$",
+META = re.compile(r"^\s*[(\[]?\s*(?:note|notes|edit|p\.?s|i (?:tried|rewrote|have rewritten|made)|this (?:version|rewrite)|here(?:'s| is) (?:the|my|a) (?:rewritten|revised)|would you like me to|should i continue|i hope this helps|you'?re absolutely right|great question|let me know (?:if|whether) you)\b.*$",
                   re.IGNORECASE | re.MULTILINE)
 
 
@@ -163,6 +239,11 @@ def tidy(text):
     text = re.sub(r"\(\s*", "(", text)
     text = re.sub(r"\s*\)", ")", text)
     text = re.sub(r"\bAlso, also\b", "Also", text)
+    # Plural nouns followed by a singular verb left behind by the foster/build swap.
+    text = re.sub(r"\b(programs|schools|institutions|policies|initiatives|efforts|systems|tools|"
+                  r"technologies|approaches|methods|practices) that builds\b",
+                  r"\1 that build", text, flags=re.IGNORECASE)
+    text = fix_articles(text)
     return "\n".join(line.strip() for line in text.split("\n"))
 
 

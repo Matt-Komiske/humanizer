@@ -10,12 +10,30 @@ _CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 CONFIG = json.load(open(_CONFIG_PATH)) if os.path.exists(_CONFIG_PATH) else {}
 DEFAULT_MODEL = os.environ.get("HUMANIZER_MODEL", CONFIG.get("chat_model", "llama3.1:8b"))
 
+# Optional Ollama limits for small GPUs. Left unset, Ollama uses its defaults (all
+# layers on the GPU, model default context). On a GPU that cannot hold the model plus
+# the detectors, set HUMANIZER_NUM_GPU=16 and HUMANIZER_NUM_CTX=4096.
+NUM_GPU = int(os.environ.get("HUMANIZER_NUM_GPU", "0"))
+NUM_CTX = int(os.environ.get("HUMANIZER_NUM_CTX", "0"))
+
+
+def _options(**extra):
+    opts = {}
+    if NUM_GPU > 0:
+        opts["num_gpu"] = NUM_GPU
+    if NUM_CTX > 0:
+        opts["num_ctx"] = NUM_CTX
+    opts.update(extra)
+    return opts
+
 TONES = {
     "standard": "a clear, natural, everyday register, like a thoughtful person writing to a colleague",
     "casual": "a relaxed, conversational register; first person and asides are fine if they fit",
     "academic": "a student or researcher writing a paper: precise and formal, but plainly worded; no first person unless the original uses it, no slang",
 }
 
+# The AI-writing "tells" below are adapted from blader/humanizer (MIT); see
+# THIRD_PARTY_NOTICES.md. They are based on Wikipedia's "Signs of AI writing".
 SYSTEM = """You rewrite text so it reads like a real person wrote it, while keeping EXACTLY the same meaning, facts, names, numbers and claims. Do not add new facts or opinions. Do not drop any point.
 
 How people actually write, and what to do:
@@ -24,8 +42,22 @@ How people actually write, and what to do:
 - Don't open sentences with transition words. Don't stack three items in a list just for rhythm.
 - Use contractions where a person would.
 - No em dashes. Few semicolons. No bold, no headings, no bullet points unless the original has them.
-- Don't add a summary sentence at the end. Don't hedge everything.
+- Don't add a summary sentence at the end. Don't hedge everything. Do not add examples, claims, or whole paragraphs that are not in the original; shorten rather than expand.
 - Restructure sentences: change the order of clauses, merge or split sentences, choose a different but accurate angle into the point. Don't just swap synonyms.
+- No "not X but Y" / "it's not just X, it's Y"; state the point directly.
+- No one-line closers or dramatic fragments ("That's the real win", "Read that again", "Let that sink in", rows of fragments).
+- No staged run-up ("Let's dive in", "Here's what you need to know", "Here's the thing", "The thing is", "Without further ado").
+- Don't rebut objections or alternatives nobody raised ("This isn't about X", "I'm not saying", "Don't get me wrong", "To be clear").
+- No aphorisms or deep-sounding phrases ("at its core", "the real question is", "what really matters", "the language/currency of").
+- Don't start several sentences the same way; merge them.
+- Don't stack qualifiers ("could potentially", "might arguably"); keep at most one.
+- Prefer is/are/has over "serves as", "stands as", "functions as", "boasts".
+- No inflated significance ("marks a pivotal moment", "plays a key role", "leaves a lasting legacy", "setting the stage for", "the future looks bright").
+- Don't bolt on shallow -ing tails (", highlighting/underscoring/reflecting/symbolizing ...") unless the source says it.
+- No sales language: nestled, vibrant, breathtaking, stunning, renowned, rich cultural heritage.
+- Don't cite vague authorities ("experts say", "studies show") unless the original does.
+- No chatbot residue ("Certainly", "Great question", "I hope this helps", "Let me know if you'd like me to") and no knowledge-cutoff disclaimers.
+- Use straight quotes, not curly quotes.
 - Write in {tone}.
 
 Output ONLY the rewritten text. No preamble, no notes, no quotation marks around it."""
@@ -71,14 +103,18 @@ def rewrite(text, tone="standard", context="", model=None, temperature=1.0, extr
             {"role": "system", "content": system},
             {"role": "user", "content": USER.format(context=ctx, text=text)},
         ],
-        "options": {"temperature": temperature, "top_p": 0.95, "repeat_penalty": 1.15,
-                    "num_predict": max(256, int(len(text.split()) * 3))},
+        "options": _options(temperature=temperature, top_p=0.95, repeat_penalty=1.15,
+                            num_predict=max(256, int(len(text.split()) * 3))),
     }
     req = urllib.request.Request(OLLAMA_URL + "/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=1800) as r:
         out = json.load(r)["message"]["content"].strip()
     out = _PREAMBLE.sub("", out).strip()
+    # drop trailing commentary the model adds about its own edit
+    parts = [p for p in re.split(r"\n\s*\n", out)
+             if not re.match(r"^\s*[(\[]?\s*(?:note|i (?:have|'ve|kept|made|tried))\b", p, re.I)]
+    out = "\n\n".join(p.strip() for p in parts).strip()
     if len(out) > 1 and out[0] == out[-1] == '"':
         out = out[1:-1].strip()
     return out
@@ -101,8 +137,8 @@ def restructure_paragraph(para, essay, instruction, tone="standard", model=None,
             {"role": "user", "content": f"The whole essay, for context:\n\"\"\"\n{essay}\n\"\"\"\n\n"
                                         f"Structural instruction: {instruction}\n\nParagraph to rewrite:\n{para}"},
         ],
-        "options": {"temperature": temperature, "top_p": 0.95, "repeat_penalty": 1.1,
-                    "num_predict": max(256, int(len(para.split()) * 3))},
+        "options": _options(temperature=temperature, top_p=0.95, repeat_penalty=1.1,
+                            num_predict=max(256, int(len(para.split()) * 3))),
     }
     req = urllib.request.Request(OLLAMA_URL + "/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -120,7 +156,9 @@ def restructure_paragraph(para, essay, instruction, tone="standard", model=None,
 # pattern instead of instructions: real human samples, then the draft, then "rewritten".
 BASE_MODEL = os.environ.get("HUMANIZER_BASE_MODEL", CONFIG.get("base_model", "llama3.1:8b-text-q4_K_M"))
 _EXAMPLES = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "style_examples.json")))
-_STOP = ["---", "\n\n\n", "Original draft", "Draft:", "Rewritten by"]
+# Each chunk is one paragraph, so anything after the first blank line is a second
+# attempt or dataset-style commentary the base model likes to continue into.
+_STOP = ["---", "\n\n", "\n\n\n", "Original draft", "Draft:", "Rewritten by"]
 
 
 def style_examples(tone):
@@ -133,8 +171,8 @@ def rewrite_base(text, tone="standard", model=None, temperature=1.0):
               f"Original draft (too stiff):\n{text}\n\n"
               f"Same answer rewritten by a person in their own words, keeping every point:\n")
     body = {"model": model or BASE_MODEL, "prompt": prompt, "raw": True, "stream": False,
-            "options": {"temperature": temperature, "top_p": 0.95, "repeat_penalty": 1.1,
-                        "num_predict": max(200, int(len(text.split()) * 2.2)), "stop": _STOP}}
+            "options": _options(temperature=temperature, top_p=0.95, repeat_penalty=1.1,
+                                num_predict=max(200, int(len(text.split()) * 2.2)), stop=_STOP)}
     req = urllib.request.Request(OLLAMA_URL + "/api/generate", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=1800) as r:

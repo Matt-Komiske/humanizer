@@ -1,9 +1,11 @@
 """Local, free AI-text detectors. Every score is a probability-like value in [0, 1],
 where higher means "more likely AI-generated"."""
 import glob
+import json
 import math
 import os
 import re
+import struct
 import threading
 
 import torch
@@ -49,9 +51,10 @@ class _DesklibModel(PreTrainedModel):
 
     def forward(self, input_ids, attention_mask=None, **_):
         h = self.model(input_ids, attention_mask=attention_mask)[0]
-        m = attention_mask.unsqueeze(-1).expand(h.size()).float()
+        m = attention_mask.unsqueeze(-1).expand(h.size()).to(h.dtype)
         pooled = (h * m).sum(1) / torch.clamp(m.sum(1), min=1e-9)
-        return self.classifier(pooled)
+        # Keep the pooled vector in the head's dtype; CUDA runs the backbone in fp16.
+        return self.classifier(pooled.to(self.classifier.weight.dtype))
 
 
 class Desklib:
@@ -81,20 +84,47 @@ class SuperAnnotate:
     repo = "SuperAnnotate/ai-detector-low-fpr"
 
     def __init__(self):
-        from safetensors.torch import load_file
         path = _snapshot(self.repo)
         cfg = RobertaConfig(vocab_size=50265, hidden_size=1024, num_hidden_layers=24,
                             num_attention_heads=16, intermediate_size=4096,
                             max_position_embeddings=514, type_vocab_size=1,
                             layer_norm_eps=1e-5, pad_token_id=1)
-        self.roberta = RobertaModel(cfg, add_pooling_layer=False)
-        self.dense = nn.Linear(1024, 1)
-        sd = load_file(os.path.join(path, "model.safetensors"))
-        self.roberta.load_state_dict({k[8:]: v for k, v in sd.items() if k.startswith("roberta.")}, strict=False)
-        self.dense.load_state_dict({"weight": sd["dense.weight"], "bias": sd["dense.bias"]})
-        self.roberta.to(device(), _half()).eval()
-        self.dense.to(device(), _half()).eval()
+        # Build the model directly on the target device, then stream the 1.4 GB checkpoint
+        # into it one tensor at a time. Loading the whole state dict at once (or memory
+        # mapping it) needs ~3 GB of commit and aborts on machines with a small page file.
+        self.roberta = RobertaModel(cfg, add_pooling_layer=False).to(device(), _half()).eval()
+        self.dense = nn.Linear(1024, 1).to(device(), _half()).eval()
+        self._load_stream(os.path.join(path, "model.safetensors"))
         self.tok = AutoTokenizer.from_pretrained(path)
+
+    def _load_stream(self, filename):
+        dtypes = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16,
+                  "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8}
+        params = dict(self.roberta.named_parameters())
+        buffers = dict(self.roberta.named_buffers())
+        with open(filename, "rb") as f:
+            header_len = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(header_len))
+            base = 8 + header_len
+            with torch.no_grad():
+                for key, info in header.items():
+                    if key == "__metadata__":
+                        continue
+                    start, end = info["data_offsets"]
+                    f.seek(base + start)
+                    raw = f.read(end - start)
+                    tensor = torch.frombuffer(bytearray(raw), dtype=dtypes[info["dtype"]]).reshape(info["shape"])
+                    if key.startswith("roberta."):
+                        name = key[len("roberta."):]
+                        target = params.get(name)
+                        if target is None:
+                            target = buffers.get(name)
+                        if target is not None:
+                            target.copy_(tensor)
+                    elif key == "dense.weight":
+                        self.dense.weight.copy_(tensor)
+                    elif key == "dense.bias":
+                        self.dense.bias.copy_(tensor)
 
     @torch.no_grad()
     def score(self, text):

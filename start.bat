@@ -1,6 +1,8 @@
 @echo off
 REM Humanizer launcher for Windows. Double-click. First run installs everything (free).
 cd /d "%~dp0"
+REM Ollama's installer does not always add itself to PATH; make it visible for this run.
+set "PATH=%PATH%;%LOCALAPPDATA%\Programs\Ollama"
 where py >nul 2>nul && (set PY=py -3) || (set PY=python)
 %PY% -c "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)" 2>nul
 if errorlevel 1 (
